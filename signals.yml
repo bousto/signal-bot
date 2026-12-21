@@ -34,20 +34,14 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run signal bot
+     - name: Run signal bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           SYMBOL: ${{ vars.SYMBOL || 'NQ=F' }}
           INTERVAL: ${{ vars.INTERVAL || '15m' }}
-          TEST_ALERT: ${{ inputs.test_alert }}
-        run: |
-          if [ "$TEST_ALERT" = "true" ]; then
-            python signal_bot.py --yf "$SYMBOL" --interval "$INTERVAL" --test-alert
-          else
-            python signal_bot.py --yf "$SYMBOL" --interval "$INTERVAL" --period 30d --lookback 3 --once
-          fi
+        run: python signal_bot.py --yf "$SYMBOL" --interval "$INTERVAL" --period 30d --lookback 3 --once
 
       - name: Save signal log back to the repo
         run: |
