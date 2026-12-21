@@ -1,9 +1,0 @@
-{
-  "source": "NQ=F",
-  "interval": "15m",
-  "data_range": "example only - generate your own with research.py",
-  "rules": [
-    {"factor": "RSI(14)", "bucket": "(0, 30]", "side": "LONG", "horizon": 4, "cost": 0.5,
-     "train_t": 2.1, "test_t": 1.2, "test_net": 1.5}
-  ]
-}
