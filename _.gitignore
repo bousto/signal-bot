@@ -1,8 +1,0 @@
-__pycache__/
-*.pyc
-.venv/
-.env
-signals.csv
-research_report.md
-*.csv
-!rules.example.json
