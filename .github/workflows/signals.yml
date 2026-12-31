@@ -1,0 +1,103 @@
+name: Signal bot
+
+on:
+  schedule:
+    # Every 5 min, Mon-Fri, 12:00-16:55 UTC.
+    # Covers gold 08:20-11:00 ET and NQ 09:30-11:30 ET in both EST and EDT.
+    # GitHub does not guarantee cron timing; runs can start late or be skipped.
+    - cron: "*/5 12-16 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Only send a test notification"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Print signals without sending notifications or saving changes"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # lets the job commit signals.csv back to the repo
+
+concurrency:
+  group: signal-bot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run signal bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          SYMBOL: ${{ vars.SYMBOL || 'NQ=F,GC=F' }}
+          INTERVAL: ${{ vars.INTERVAL || '15m' }}
+          STRATEGY: ${{ vars.STRATEGY || 'auto' }}
+          TEST_ALERT: ${{ inputs.test_alert }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          set -u
+          if [ -z "$DISCORD_WEBHOOK_URL" ] && [ "$DRY_RUN" != "true" ]; then
+            echo "::warning::DISCORD_WEBHOOK_URL secret is not set; no alerts will be sent to Discord."
+          fi
+
+          period=30d
+          if [ "$INTERVAL" = "1m" ]; then period=7d; fi
+          if [ "$STRATEGY" != "research" ]; then period=60d; fi
+          extra=()
+          if [ "$DRY_RUN" = "true" ]; then extra+=(--dry-run); fi
+
+          IFS=',' read -r -a symbols <<< "$SYMBOL"
+          status=0
+          ran=0
+          for raw in "${symbols[@]}"; do
+            symbol=$(echo "$raw" | xargs)
+            [ -n "$symbol" ] || continue
+            ran=$((ran + 1))
+            if [ "$TEST_ALERT" = "true" ]; then
+              python signal_bot.py --yf "$symbol" --interval "$INTERVAL" --test-alert "${extra[@]}"
+              exit $?
+            fi
+            rules=rules.json
+            base="${symbol%%=*}"
+            if [[ "$SYMBOL" == *,* || -f "rules_$base.json" ]]; then
+              rules="rules_$base.json"
+            fi
+            python signal_bot.py --yf "$symbol" --interval "$INTERVAL" --period "$period" \
+              --rules "$rules" --strategy "$STRATEGY" --lookback 12 --once "${extra[@]}" || status=1
+          done
+          if [ "$ran" -eq 0 ]; then
+            echo "No symbols configured." >&2
+            exit 1
+          fi
+          exit "$status"
+
+      - name: Save signal log back to the repo
+        if: ${{ !cancelled() && !inputs.dry_run && !inputs.test_alert }}
+        shell: bash
+        run: |
+          if [ -n "$(git status --porcelain signals.csv sr_signals.csv 2>/dev/null)" ]; then
+            git config user.name "signal-bot"
+            git config user.email "signal-bot@users.noreply.github.com"
+            git add -A -- signals.csv sr_signals.csv
+            git commit -m "Update signals log"
+            if ! git push; then
+              git pull --rebase origin "$GITHUB_REF_NAME"
+              git push
+            fi
+          fi
