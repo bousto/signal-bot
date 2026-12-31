@@ -25,7 +25,13 @@ python signal_bot.py --yf NQ=F --interval 15m --period 30d
 python signal_bot.py --yf NQ=F --interval 15m --period 30d --once
 ```
 
-If research finds no survivors, `rules.json` is empty and the bot will refuse to run. That is a legitimate result, not a bug.
+If research finds no survivors, `rules.json` contains an empty rules list and the bot will refuse to run. That is a legitimate result, not a bug.
+
+For a check that prints the Discord payload without sending anything or changing the signal log:
+
+```bash
+python signal_bot.py --yf NQ=F --interval 15m --period 30d --dry-run
+```
 
 ## Alerts (optional)
 
@@ -37,6 +43,15 @@ export TELEGRAM_CHAT_ID=...
 export DISCORD_WEBHOOK_URL=...
 python signal_bot.py --yf NQ=F --interval 15m --test-alert
 ```
+
+Create the Discord URL in the channel's **Edit Channel → Integrations → Webhooks → Copy Webhook URL**.
+This bot uses a webhook, not a Discord bot token.
+Local runs also read these variables from a `.env` file in the current working directory.
+Environment variables take precedence over that file.
+
+Failed Discord deliveries are saved in `signals.csv` and retried on the next check.
+An undelivered entry signal expires when its holding period ends.
+Run the offline tests with `python -m unittest discover -s tests -v`.
 
 Never commit tokens. `.env` is in `.gitignore`.
 
@@ -54,9 +69,18 @@ The workflow in `.github/workflows/signals.yml` runs `signal_bot.py --once` ever
 
 1. **Commit `rules.json`.** Run `research.py` on your computer first, then commit the `rules.json` it creates. The Action reads it from the repo.
 2. **Add secrets** (optional, for phone alerts): repo **Settings → Secrets and variables → Actions → Secrets**, then add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` and/or `DISCORD_WEBHOOK_URL`.
-3. **Change symbol or bar size** (optional): same page, **Variables** tab, add `SYMBOL` (e.g. `GC=F`) and `INTERVAL` (e.g. `15m`). Defaults are `NQ=F` and `15m`. These must match what `rules.json` was researched on.
-4. **Turn it on:** go to the **Actions** tab, enable workflows if prompted, open **Signal bot**, and click **Run workflow**. Tick "test_alert" first to confirm notifications, then run it again without it.
-5. **Watch it:** each run's log shows `checked bar ...`. New signals appear as alerts and as rows in `signals.csv`.
+3. **Watch both NQ and gold** (optional): create and commit separate rules files:
+
+   ```bash
+   python research.py --yf NQ=F --interval 15m --period 60d --rules-out rules_NQ.json
+   python research.py --yf GC=F --interval 15m --period 60d --rules-out rules_GC.json
+   ```
+
+   Then set the repository variable `SYMBOL` to `NQ=F,GC=F`. Each market needs at least one surviving rule; otherwise that market's check exits with an error.
+
+4. **Change symbol or bar size** (optional): same page, **Variables** tab, add `SYMBOL` (e.g. `GC=F`) and `INTERVAL` (e.g. `15m`). Defaults are `NQ=F` and `15m`. These must match what `rules.json` was researched on.
+5. **Turn it on:** go to the **Actions** tab, enable workflows if prompted, open **Signal bot**, and click **Run workflow**. Tick "test_alert" first to confirm notifications, then run it again without it.
+6. **Watch it:** each run's log shows `checked bar ...`. New signals appear as alerts and as rows in `signals.csv`.
 
 Things to know about Actions:
 - **Use a private repo.** `signals.csv` and your rules would otherwise be public.

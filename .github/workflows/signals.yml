@@ -6,6 +6,15 @@ on:
     # GitHub cron uses UTC. Widen the hours (e.g. "*/15 * * * 0-5") to also catch overnight/Asia rules.
     - cron: "*/15 12-22 * * 1-5"
   workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Only send a test notification"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Print signals without sending notifications or saving changes"
+        type: boolean
+        default: false
 
 permissions:
   contents: write   # lets the job commit signals.csv back to the repo
@@ -19,9 +28,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -36,14 +45,56 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           SYMBOL: ${{ vars.SYMBOL || 'NQ=F' }}
           INTERVAL: ${{ vars.INTERVAL || '15m' }}
-        run: python signal_bot.py --yf "$SYMBOL" --interval "$INTERVAL" --period 30d --lookback 3 --once
+          TEST_ALERT: ${{ inputs.test_alert }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          set -u
+          if [ -z "$DISCORD_WEBHOOK_URL" ] && [ "$DRY_RUN" != "true" ]; then
+            echo "::warning::DISCORD_WEBHOOK_URL secret is not set; no alerts will be sent to Discord."
+          fi
+
+          period=30d
+          if [ "$INTERVAL" = "1m" ]; then period=7d; fi
+          extra=()
+          if [ "$DRY_RUN" = "true" ]; then extra+=(--dry-run); fi
+
+          IFS=',' read -r -a symbols <<< "$SYMBOL"
+          status=0
+          ran=0
+          for raw in "${symbols[@]}"; do
+            symbol=$(echo "$raw" | xargs)
+            [ -n "$symbol" ] || continue
+            ran=$((ran + 1))
+            if [ "$TEST_ALERT" = "true" ]; then
+              python signal_bot.py --yf "$symbol" --interval "$INTERVAL" --test-alert "${extra[@]}"
+              exit $?
+            fi
+            rules=rules.json
+            base="${symbol%%=*}"
+            if [[ "$SYMBOL" == *,* || -f "rules_$base.json" ]]; then
+              rules="rules_$base.json"
+            fi
+            python signal_bot.py --yf "$symbol" --interval "$INTERVAL" --period "$period" \
+              --rules "$rules" --lookback 3 --once "${extra[@]}" || status=1
+          done
+          if [ "$ran" -eq 0 ]; then
+            echo "No symbols configured." >&2
+            exit 1
+          fi
+          exit "$status"
 
       - name: Save signal log back to the repo
+        if: ${{ !cancelled() && !inputs.dry_run && !inputs.test_alert }}
+        shell: bash
         run: |
           if [ -n "$(git status --porcelain signals.csv 2>/dev/null)" ]; then
             git config user.name "signal-bot"
             git config user.email "signal-bot@users.noreply.github.com"
             git add signals.csv
             git commit -m "Update signals log"
-            git push
+            if ! git push; then
+              git pull --rebase origin "$GITHUB_REF_NAME"
+              git push
+            fi
           fi
