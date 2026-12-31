@@ -7,6 +7,9 @@ Port of the backtest in topdown.py / backtest.py:
       VWAP direction, 15m 200 SMA direction, stop 1x 15m ATR(14)
   GC: same levels and VWAP direction, no moving-average filter, stop 1x 15m ATR(14)
 
+Default SR_SESSION=full watches the whole Globex session. SR_SESSION=morning
+restores the original morning windows used by the backtest.
+
 4h swings are included because the saved best-config trades used them
 (levels="topdown"). Set include_4h=False to drop them.
 
@@ -15,8 +18,13 @@ two-loss daily stop match the backtest. It does not place orders.
 """
 from __future__ import annotations
 
+import os
+import re
+
 import numpy as np
 import pandas as pd
+
+from market_clock import market_open
 
 TZ = "America/New_York"
 
@@ -57,6 +65,63 @@ def instrument_for(symbol):
 def tmin(value):
     hour, minute = value.split(":")
     return int(hour) * 60 + int(minute)
+
+
+def parse_windows(value):
+    windows = []
+    for part in value.split(","):
+        part = part.strip()
+        m = re.fullmatch(r"(\d{2}):(\d{2})-(\d{2}):(\d{2})", part)
+        if not m:
+            raise ValueError(f"Invalid SR window {part!r}; use HH:MM-HH:MM in New York time.")
+        h0, m0, h1, m1 = map(int, m.groups())
+        if not (0 <= h0 < 24 and 0 <= h1 < 24 and 0 <= m0 < 60 and 0 <= m1 < 60):
+            raise ValueError(f"Invalid SR window {part!r}.")
+        w0, w1 = h0 * 60 + m0, h1 * 60 + m1
+        if w0 == w1:
+            raise ValueError("SR window start and end must differ; use full for the whole session.")
+        windows.append((w0, w1))
+    return windows
+
+
+def session_config(symbol, session=None):
+    inst = instrument_for(symbol)
+    global_mode = (os.getenv("SR_SESSION") or "full").strip().lower()
+    if session is None:
+        if global_mode not in ("full", "morning"):
+            raise ValueError("SR_SESSION must be full or morning.")
+        # Validate both overrides so a configuration error is not silently ignored.
+        for name in INSTR:
+            override = (os.getenv(f"SR_WINDOW_{name}") or "").strip().lower()
+            if override and override not in ("full", "morning"):
+                parse_windows(override)
+        mode = (os.getenv(f"SR_WINDOW_{inst}") or global_mode).strip().lower()
+    else:
+        mode = session.strip().lower()
+    if mode == "full":
+        return mode, [(18 * 60, 17 * 60)]
+    if mode == "morning":
+        w = INSTR[inst]["win"]
+        return mode, [(tmin(w[0]), tmin(w[1]))]
+    return "custom", parse_windows(mode)
+
+
+def describe_session(symbol, session=None):
+    mode, windows = session_config(symbol, session)
+    def fmt(n):
+        return f"{n // 60:02d}:{n % 60:02d}"
+    text = ", ".join(f"{fmt(a)}-{fmt(b)}" for a, b in windows)
+    return f"{mode} ({text} ET)"
+
+
+def in_windows(minute, windows):
+    for start, end in windows:
+        if start < end:
+            if start <= minute < end:
+                return True
+        elif minute >= start or minute < end:
+            return True
+    return False
 
 
 def normalize_bars(df):
@@ -245,7 +310,7 @@ def merge_levels(levels, tol):
 
 
 def run_strategy(df5, symbol, include_4h=True, vol_mult=1.5, swing_days_1h=5,
-                 swing_days_4h=20, retest_window_bars=12):
+                 swing_days_4h=20, retest_window_bars=12, session=None):
     """Return one row per completed or still-open trade, matching the backtest."""
     inst = instrument_for(symbol)
     cfg = INSTR[inst]
@@ -257,7 +322,9 @@ def run_strategy(df5, symbol, include_4h=True, vol_mult=1.5, swing_days_1h=5,
     sw1 = swings_tf(h1, 1, 2, "SW1H")
     sw4 = swings_tf(h4, 4, 2, "SW4H") if include_4h else []
     day_levels, _sessions = build_day_levels(d, inst)
+    mode, windows = session_config(symbol, session)
     w0, w1 = tmin(cfg["win"][0]), tmin(cfg["win"][1])
+    overnight_end = tmin(cfg["on_end"])
     tick = cfg["tick"]
     cost_pts = 2 * tick + cfg["comm"] / cfg["pv"]
     ma_filter = cfg["ma_filter"]
@@ -265,9 +332,12 @@ def run_strategy(df5, symbol, include_4h=True, vol_mult=1.5, swing_days_1h=5,
     trades = []
 
     def record(pos, exit_time, px, why, bars_held, sess):
-        gross = (px - pos["entry"]) * pos["dir"]
-        net = gross - cost_pts
-        result_r = net / pos["risk"]
+        if px is None:
+            gross = net = result_r = np.nan
+        else:
+            gross = (px - pos["entry"]) * pos["dir"]
+            net = gross - cost_pts
+            result_r = net / pos["risk"]
         trades.append(dict(
             instrument=inst,
             symbol=symbol,
@@ -298,6 +368,7 @@ def run_strategy(df5, symbol, include_4h=True, vol_mult=1.5, swing_days_1h=5,
         ))
         return result_r
 
+    latest_session = rows.sess.iloc[-1] if len(rows) else None
     for sess, group in rows.groupby("sess"):
         info = day_levels[sess]
         if not info["has_prev"]:
@@ -309,8 +380,16 @@ def run_strategy(df5, symbol, include_4h=True, vol_mult=1.5, swing_days_1h=5,
             bar_end = r.end
             mend_end = bar_end.hour * 60 + bar_end.minute
             mend_start = r.mend_start
-            in_window_entry = (mend_end > w0) and (mend_end <= w1) and not (mend_start >= 17 * 60)
-            is_last_window_bar = mend_end == w1
+            if mode == "morning":
+                in_window_entry = (mend_end > w0) and (mend_end <= w1) and not (mend_start >= 17 * 60)
+                is_last_window_bar = mend_end == w1
+                flatten_now = is_last_window_bar
+            else:
+                bar_open = market_open(r.start.to_pydatetime())
+                after_cutoff = 16 * 60 + 30 < mend_end < 18 * 60
+                in_window_entry = bar_open and not after_cutoff and in_windows(int(mend_start), windows)
+                is_last_window_bar = False
+                flatten_now = 16 * 60 + 55 <= mend_end < 18 * 60
 
             if pos is not None and i > pos["entry_i"]:
                 ex = None
@@ -332,9 +411,9 @@ def run_strategy(df5, symbol, include_4h=True, vol_mult=1.5, swing_days_1h=5,
                         ex = (r.Open, "target_gap")
                     elif r.Low <= pos["target"]:
                         ex = (pos["target"], "target")
-                if ex is None and is_last_window_bar:
+                if ex is None and flatten_now:
                     ex = (r.Close, "time")
-                if ex is None and j_pos == len(indexes) - 1:
+                if ex is None and j_pos == len(indexes) - 1 and sess != latest_session:
                     ex = (r.Close, "session_end")
                 if ex is not None:
                     px, why = ex
@@ -350,6 +429,10 @@ def run_strategy(df5, symbol, include_4h=True, vol_mult=1.5, swing_days_1h=5,
                 continue
 
             levels = list(info["static"])
+            if mode != "morning":
+                # Current overnight range is used only after it is complete.
+                if mend_start >= 18 * 60 or mend_start < overnight_end:
+                    levels = [(name, price) for name, price in levels if name not in ("ONH", "ONL")]
             cut1 = bar_end - pd.Timedelta(days=swing_days_1h + 3)
             for conf, price, pivot_time, tag in sw1:
                 if conf <= bar_end and pivot_time >= cut1:

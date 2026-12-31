@@ -40,6 +40,7 @@ import pandas as pd
 
 import research
 import strategy_sr
+from market_clock import market_open
 
 NY = research.NY
 LOG_COLS = ["bar_time", "symbol", "factor", "bucket", "side", "entry", "horizon",
@@ -114,7 +115,8 @@ def load_dotenv(path=".env"):
                 continue
             key, value = line.split("=", 1)
             key, value = key.strip(), value.strip()
-            if key not in ("DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+            if key not in ("DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+             "STRATEGY", "SR_SESSION", "SR_WINDOW_NQ", "SR_WINDOW_GC", "SR_INCLUDE_4H"):
                 continue
             if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                 value = value[1:-1]
@@ -679,6 +681,10 @@ def retry_sr_pending(path, symbol):
 def check_sr(args):
     symbol = args.yf
     strategy_sr.instrument_for(symbol)
+    strategy_sr.session_config(symbol)
+    if not args.csv and not DRY_RUN and not market_open(pd.Timestamp.now(tz="UTC").to_pydatetime()):
+        print("CME Globex is closed; skipping this run.")
+        return
     period = args.period if args.period_explicit else "60d"
     if args.csv:
         raw = pd.read_csv(args.csv)
@@ -748,7 +754,14 @@ def check_sr(args):
             text = strategy_sr.format_alert(trade._asdict(), detected_late_min=late)
             if trade.status == "closed":
                 text += f"\nAlready {trade.exit_reason} at {float(trade.exit):.2f} before this alert."
-            pending = notify_record(text, "signal", expires=(entry_utc + pd.Timedelta(hours=3)).isoformat())
+            expires = entry_utc + pd.Timedelta(hours=3)
+            local_entry = entry_utc.tz_convert(strategy_sr.TZ)
+            close_day = local_entry.tz_localize(None).normalize()
+            if local_entry.hour >= 18:
+                close_day += pd.Timedelta(days=1)
+            daily_close = (close_day + pd.Timedelta(hours=16, minutes=55)).tz_localize(strategy_sr.TZ).tz_convert("UTC")
+            expires = min(expires, daily_close)
+            pending = notify_record(text, "signal", expires=expires.isoformat())
             row = {
                 "bar_time": pd.Timestamp(trade.bar_time).isoformat(),
                 "entry_time": entry_time.isoformat(),
@@ -847,10 +860,17 @@ def main():
 
     strategy = choose_strategy(args)
     if strategy == "sr":
+        try:
+            session_text = strategy_sr.describe_session(args.yf)
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
         if args.log == "signals.csv":
             args.log = "sr_signals.csv"
+        if not DRY_RUN and not args.csv and not market_open() and args.once:
+            print("CME Globex is closed; skipping this run.")
+            return
         print(f"Watching {args.yf} with the support/resistance strategy on closed 5-minute bars. "
-              "Alerts only - no orders are placed.")
+              f"Session: {session_text}. Alerts only - no orders are placed.")
         if not DRY_RUN and not hook and not telegram:
             print("WARNING: DISCORD_WEBHOOK_URL is not set. Signals will only be printed to the console.",
                   file=sys.stderr)
