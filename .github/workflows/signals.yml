@@ -66,9 +66,9 @@ jobs:
         run: |
           set -u
           if [ "$DRY_RUN" = "true" ]; then
-            unset DISCORD_WEBHOOK_URL TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID
+            export DISCORD_WEBHOOK_URL= TELEGRAM_BOT_TOKEN= TELEGRAM_CHAT_ID=
           fi
-          if [ -z "$DISCORD_WEBHOOK_URL" ] && [ "$DRY_RUN" != "true" ]; then
+          if [ -z "${DISCORD_WEBHOOK_URL:-}" ] && [ "$DRY_RUN" != "true" ]; then
             echo "::warning::DISCORD_WEBHOOK_URL secret is not set; no alerts will be sent to Discord."
           fi
 
