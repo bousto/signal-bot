@@ -38,13 +38,29 @@ python signal_bot.py --yf NQ=F --interval 15m --period 30d --dry-run
 
 For `NQ=F` and `GC=F`, the bot now uses `strategy_sr.py` by default. It does **not** need `rules.json`.
 
-This is the backtested top-down ruleset:
+This is the top-down ruleset that was backtested during the morning windows:
 
 - Levels: 1-hour swing highs/lows, 4-hour swing highs/lows, prior regular-session high/low, and overnight high/low from 18:00 ET to the session start. The saved best configs included 4-hour swings, so they are on by default. Set `SR_INCLUDE_4H=0` to drop them.
 - Triggers on closed 5-minute bars: rejection or continuation, with trigger volume at least 1.5x the previous 20-bar average.
 - Direction: longs only above session VWAP anchored at 18:00 ET, shorts only below. NQ also requires the last closed 15-minute close to be above (long) or below (short) the 15-minute 200 SMA.
 - Stop: 1x the 15-minute ATR(14). Target: the next level or 2R, whichever is closer.
-- Windows: NQ 09:30-11:30 ET, gold 08:20-11:00 ET. No new entry on the bar that closes at the end of the window. At most 2 losing trades per day per symbol, and only one open trade at a time.
+- Windows: by default, both instruments use the full CME Globex session, from Sunday 18:00 ET to Friday 17:00 ET, excluding the daily 17:00-18:00 ET break. This mode has not been separately backtested for performance. Overnight volume is thinner, so the relative 1.5x volume filter can trigger on less activity than during the regular session.
+- In full or custom sessions, the last new entry is at 16:30 ET. Remaining paper trades are flattened at 16:55 ET, before the daily close. The bot only sends alerts; close any real position yourself.
+- VWAP and the limit of 2 losing trades per day per symbol reset at 18:00 ET. Only one paper trade per symbol is open at a time. Two early overnight losses therefore stop signals for that symbol for the rest of that session.
+- Overnight high/low becomes available only after the overnight range is complete: 09:30 ET for NQ and 08:20 ET for gold. Before then, the bot uses confirmed swing levels and the previous day's regular-session high/low. No unfinished overnight or current-day regular-session range is used.
+
+### Session configuration
+
+Set these environment variables locally, or create repository variables with the same names under **Settings → Secrets and variables → Actions → Variables**:
+
+| Variable | Values |
+|---|---|
+| `SR_SESSION` | `full` (default) or `morning` (original NQ 09:30-11:30 ET and gold 08:20-11:00 ET, closed at the end of each window) |
+| `SR_WINDOW_NQ`, `SR_WINDOW_GC` | Per-symbol override: `full`, `morning`, or one or more comma-separated `HH:MM-HH:MM` windows in ET |
+
+Example: `SR_WINDOW_NQ=18:00-02:00,09:30-12:00`. Windows can cross midnight.
+Custom windows still respect market hours, the 16:30 ET entry cutoff, and the 16:55 ET flatten time.
+Trades opened during a custom window can remain open after that window ends until stop, target, or 16:55 ET.
 
 Signals are logged to `sr_signals.csv`.
 
@@ -88,11 +104,11 @@ Never commit tokens. `.env` is in `.gitignore`.
 
 ## Running it on GitHub Actions (no server needed)
 
-The workflow in `.github/workflows/signals.yml` runs `signal_bot.py --once` every 5 minutes on weekdays during the morning windows and commits `sr_signals.csv` (and `signals.csv` if present) back to the repo, so the bot remembers past signals between runs.
+The workflow in `.github/workflows/signals.yml` runs `signal_bot.py --once` every 5 minutes and commits `sr_signals.csv` (and `signals.csv` if present) back to the repo, so the bot remembers past signals between runs.
 
-1. **Commit `rules.json`.** Run `research.py` on your computer first, then commit the `rules.json` it creates. The Action reads it from the repo.
+1. **Choose the strategy.** The default support/resistance strategy needs no rules file. Only if you select `STRATEGY=research`, run `research.py` and commit `rules.json`.
 2. **Add secrets** (optional, for phone alerts): repo **Settings → Secrets and variables → Actions → Secrets**, then add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` and/or `DISCORD_WEBHOOK_URL`.
-3. **Watch both NQ and gold** (optional): create and commit separate rules files:
+3. **Legacy research strategy for both markets** (optional): the default workflow already watches both NQ and gold. For `STRATEGY=research`, create and commit separate rules files:
 
    ```bash
    python research.py --yf NQ=F --interval 15m --period 60d --rules-out rules_NQ.json
@@ -101,18 +117,27 @@ The workflow in `.github/workflows/signals.yml` runs `signal_bot.py --once` ever
 
    Then set the repository variable `SYMBOL` to `NQ=F,GC=F`. Each market needs at least one surviving rule; otherwise that market's check exits with an error.
 
-4. **Change symbol or bar size** (optional): same page, **Variables** tab, add `SYMBOL` (e.g. `GC=F`) and `INTERVAL` (e.g. `15m`). Defaults are `NQ=F` and `15m`. These must match what `rules.json` was researched on.
+4. **Change symbol or bar size** (optional): same page, **Variables** tab, add `SYMBOL` (e.g. `GC=F`) and `INTERVAL` (e.g. `15m`). Defaults are `NQ=F,GC=F` and `15m`. The support/resistance strategy always uses 5-minute bars. For the research strategy, symbol and interval must match `rules.json`.
 5. **Turn it on:** go to the **Actions** tab, enable workflows if prompted, open **Signal bot**, and click **Run workflow**. Tick "test_alert" first to confirm notifications, then run it again without it.
 6. **Watch it:** each run's log shows `checked bar ...`. New signals appear as alerts and as rows in `signals.csv`.
 
 Things to know about Actions:
 - **Use a private repo.** `signals.csv` and your rules would otherwise be public.
-- **Schedules are not exact.** GitHub often starts scheduled runs 5-30 minutes late, and sometimes skips one. The bot scans the last 3 bars each run so it can still catch a signal, and marks it "detected N min after that bar closed". Late alerts matter if your hold time is short.
-- **Free minutes:** public repos are unlimited. Private repos get a monthly allowance, and a run every 15 minutes uses a good chunk of it. The default schedule covers the US session only to save minutes.
-- **Hours:** rules that fire in overnight or Asia buckets will be missed unless you widen the cron hours.
+- **Schedules are not exact.** GitHub often starts scheduled runs 5-30 minutes late, and sometimes skips one. The workflow scans up to the last 12 bars for the support/resistance strategy so it can still catch a signal, and marks it "detected N min after that bar closed". Late alerts matter if your hold time is short.
+- **Free minutes:** public repos are unlimited. Private repos get a monthly allowance, and a run every 15 minutes uses a good chunk of it. The default schedule checks every 5 minutes around the clock.
+- **Closed market:** scheduled runs check New York time before installing dependencies. During the daily break and weekend they exit successfully without downloading data or committing logs. Manual dry runs can still load and print signals while the market is closed. Exchange holidays and early closes are not built into this clock; the bot skips stale data.
 - **Inactivity:** GitHub disables scheduled workflows after about 60 days with no repo activity. The log commits usually count, but if it stops, re-enable it in the Actions tab.
 - **Yahoo from cloud servers** sometimes rate-limits or blocks GitHub's IPs. The bot retries 3 times, but if runs keep failing, a small VPS or your own computer is more reliable.
 
 Latency: GitHub Actions cron is not exact. A 5-minute schedule can still start several minutes late, and a run can be skipped. A 15-minute schedule can make an alert up to about 15 minutes late, plus any Yahoo delay. A small always-on host running the bot in a loop is more reliable for 5-minute entries.
 
 The scheduled workflow watches `NQ=F,GC=F` unless the repository variable `SYMBOL` is set.
+
+To count signals from a dry-run replay of recent sessions without sending anything:
+
+```bash
+python replay_sr.py --days 5
+```
+
+Replay buckets use the trigger bar's start time in ET: Asia 18:00-03:00, London 03:00-09:30, NY AM 09:30-12:00, and NY PM 12:00-17:00.
+The original `python replay_sr.py` comparison uses morning mode because that is what the saved backtest used.

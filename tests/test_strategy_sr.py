@@ -19,7 +19,7 @@ def load_bars(inst):
 
 
 def compare(symbol, inst, ref_name):
-    got = sr.run_strategy(load_bars(inst), symbol, include_4h=True)
+    got = sr.run_strategy(load_bars(inst), symbol, include_4h=True, session="morning")
     exp = pd.read_csv(BACKTEST / "results" / ref_name)
     cols = ["entry_time", "setup", "direction", "level_type", "level", "entry", "stop", "target", "risk_pts", "exit_reason"]
     g = got[cols].copy()
@@ -53,7 +53,7 @@ class StrategyReplayTests(unittest.TestCase):
         self.assertTrue((merged.exit_reason_bt == merged.exit_reason_bot).all())
 
     def test_alert_contains_required_fields(self):
-        got = sr.run_strategy(load_bars("NQ"), "NQ=F")
+        got = sr.run_strategy(load_bars("NQ"), "NQ=F", session="morning")
         text = sr.format_alert(got.iloc[0].to_dict())
         for piece in ["SIGNAL", "NQ=F", "Setup:", "Level:", "Entry:", "Stop:", "Target:", "R:", "ET"]:
             self.assertIn(piece, text)
