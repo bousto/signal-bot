@@ -34,14 +34,18 @@ NY = "America/New_York"
 def load_yf(sym, interval, period):
     import yfinance as yf
     df = yf.download(sym, period=period, interval=interval, progress=False, auto_adjust=False)
-    if df.empty:
+    if df is None or df.empty:
         sys.exit("No data came back from Yahoo.")
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df.columns = [str(c).lower() for c in df.columns]
     idx = df.index
     df.index = idx.tz_convert("UTC") if idx.tz is not None else idx.tz_localize("UTC")
-    return df[["open", "high", "low", "close", "volume"]].dropna()
+    df = df[["open", "high", "low", "close", "volume"]].dropna()
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    if df.empty:
+        sys.exit("No usable price data came back from Yahoo.")
+    return df
 
 
 def load_csv(path, tz):
@@ -267,7 +271,8 @@ def main():
               "horizon": a.horizon, "cost": a.cost,
               "train_t": round(float(r.train_t), 2), "test_t": round(float(r.test_t), 2),
               "test_net": round(float(r.test_net), 2)} for r in surv.itertuples()]
-    meta = {"source": a.yf or a.csv or "synthetic", "interval": a.interval,
+    meta = {"source": a.yf or a.csv or "synthetic",
+            "source_type": "yf" if a.yf else "csv" if a.csv else "synthetic", "interval": a.interval,
             "data_range": f"{d.index[0]:%Y-%m-%d} to {d.index[-1]:%Y-%m-%d}", "rules": rules}
     with open(a.rules_out, "w") as fh:
         json.dump(meta, fh, indent=2)
