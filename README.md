@@ -33,6 +33,29 @@ For a check that prints the Discord payload without sending anything or changing
 python signal_bot.py --yf NQ=F --interval 15m --period 30d --dry-run
 ```
 
+
+## Support/resistance signals (default for NQ and gold)
+
+For `NQ=F` and `GC=F`, the bot now uses `strategy_sr.py` by default. It does **not** need `rules.json`.
+
+This is the backtested top-down ruleset:
+
+- Levels: 1-hour swing highs/lows, 4-hour swing highs/lows, prior regular-session high/low, and overnight high/low from 18:00 ET to the session start. The saved best configs included 4-hour swings, so they are on by default. Set `SR_INCLUDE_4H=0` to drop them.
+- Triggers on closed 5-minute bars: rejection or continuation, with trigger volume at least 1.5x the previous 20-bar average.
+- Direction: longs only above session VWAP anchored at 18:00 ET, shorts only below. NQ also requires the last closed 15-minute close to be above (long) or below (short) the 15-minute 200 SMA.
+- Stop: 1x the 15-minute ATR(14). Target: the next level or 2R, whichever is closer.
+- Windows: NQ 09:30-11:30 ET, gold 08:20-11:00 ET. No new entry on the bar that closes at the end of the window. At most 2 losing trades per day per symbol, and only one open trade at a time.
+
+Signals are logged to `sr_signals.csv`.
+
+```bash
+python signal_bot.py --yf NQ=F --once
+python signal_bot.py --yf GC=F --dry-run
+python signal_bot.py --yf NQ=F --strategy research --rules rules.json --once
+```
+
+Set `STRATEGY=research` to use the old `rules.json` path. `STRATEGY=sr` forces the support/resistance engine.
+
 ## Alerts (optional)
 
 Set any of these environment variables, then test with `--test-alert`:
@@ -65,7 +88,7 @@ Never commit tokens. `.env` is in `.gitignore`.
 
 ## Running it on GitHub Actions (no server needed)
 
-The workflow in `.github/workflows/signals.yml` runs `signal_bot.py --once` every 15 minutes on weekdays and commits `signals.csv` back to the repo, so the bot remembers past signals between runs.
+The workflow in `.github/workflows/signals.yml` runs `signal_bot.py --once` every 5 minutes on weekdays during the morning windows and commits `sr_signals.csv` (and `signals.csv` if present) back to the repo, so the bot remembers past signals between runs.
 
 1. **Commit `rules.json`.** Run `research.py` on your computer first, then commit the `rules.json` it creates. The Action reads it from the repo.
 2. **Add secrets** (optional, for phone alerts): repo **Settings → Secrets and variables → Actions → Secrets**, then add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` and/or `DISCORD_WEBHOOK_URL`.
@@ -89,3 +112,7 @@ Things to know about Actions:
 - **Hours:** rules that fire in overnight or Asia buckets will be missed unless you widen the cron hours.
 - **Inactivity:** GitHub disables scheduled workflows after about 60 days with no repo activity. The log commits usually count, but if it stops, re-enable it in the Actions tab.
 - **Yahoo from cloud servers** sometimes rate-limits or blocks GitHub's IPs. The bot retries 3 times, but if runs keep failing, a small VPS or your own computer is more reliable.
+
+Latency: GitHub Actions cron is not exact. A 5-minute schedule can still start several minutes late, and a run can be skipped. A 15-minute schedule can make an alert up to about 15 minutes late, plus any Yahoo delay. A small always-on host running the bot in a loop is more reliable for 5-minute entries.
+
+The scheduled workflow watches `NQ=F,GC=F` unless the repository variable `SYMBOL` is set.

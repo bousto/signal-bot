@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 import pandas as pd
 
 import research
+import strategy_sr
 
 NY = research.NY
 LOG_COLS = ["bar_time", "symbol", "factor", "bucket", "side", "entry", "horizon",
@@ -566,6 +567,221 @@ def check_once(args, rules_data):
     print_summary(args.log)
 
 
+
+# ---------------------------------------------------------------- S/R strategy
+SR_LOG_COLS = [
+    "bar_time", "entry_time", "symbol", "setup", "direction", "level_type", "level_source",
+    "level", "entry", "stop", "target", "risk_pts", "exit_time", "exit", "exit_reason",
+    "R", "status", "discord_pending",
+]
+
+
+def choose_strategy(args):
+    requested = (args.strategy or os.getenv("STRATEGY") or "auto").strip().lower()
+    if requested in ("sr", "research"):
+        return requested
+    if requested != "auto":
+        raise SystemExit("STRATEGY must be auto, sr, or research.")
+    try:
+        strategy_sr.instrument_for(args.yf)
+        return "sr"
+    except ValueError:
+        return "research"
+
+
+def read_sr_log(path):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return pd.DataFrame(columns=SR_LOG_COLS)
+    log = pd.read_csv(path)
+    if "entry_time" not in log.columns or "setup" not in log.columns:
+        return pd.DataFrame(columns=SR_LOG_COLS)
+    if "discord_pending" not in log.columns:
+        log["discord_pending"] = ""
+    log["discord_pending"] = log["discord_pending"].fillna("").astype(object)
+    return log
+
+
+def write_sr_log(path, log):
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".signals-", suffix=".csv", dir=directory)
+    try:
+        with os.fdopen(fd, "w", newline="") as fh:
+            log.reindex(columns=SR_LOG_COLS).to_csv(fh, index=False)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def sr_key(symbol, entry_time, setup, direction):
+    ts = pd.Timestamp(entry_time)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize(strategy_sr.TZ)
+    return (symbol, ts.tz_convert("UTC").isoformat(), str(setup), str(direction))
+
+
+def fetch_5m(symbol, period):
+    df = None
+    for attempt in range(3):
+        try:
+            df = research.load_yf(symbol, "5m", period)
+            break
+        except (Exception, SystemExit) as e:
+            print(f"[fetch attempt {attempt + 1}/3 failed] {e}", file=sys.stderr)
+            time.sleep(5 * (attempt + 1))
+    if df is None or df.empty:
+        raise RuntimeError("Could not download 5-minute data from Yahoo after 3 tries.")
+    now = pd.Timestamp.now(tz="UTC")
+    closed = df[df.index + pd.Timedelta(minutes=5) <= now]
+    if closed.empty:
+        raise RuntimeError("Yahoo returned no closed 5-minute bars.")
+    return closed
+
+
+def retry_sr_pending(path, symbol):
+    if not os.path.exists(path):
+        return
+    log = read_sr_log(path)
+    now = pd.Timestamp.now(tz="UTC")
+    for i, row in log[log.symbol == symbol].iterrows():
+        items = pending_items(row.discord_pending)
+        if not items:
+            continue
+        remaining = []
+        unavailable = False
+        for item in items:
+            if item.get("expires") and now >= pd.Timestamp(item["expires"]):
+                print(f"[discord] Dropped an undelivered S/R alert after its window: {symbol} {row.entry_time}",
+                      file=sys.stderr)
+                continue
+            if not os.getenv("DISCORD_WEBHOOK_URL", "").strip() and not DRY_RUN:
+                global _delivery_failed
+                _delivery_failed = True
+                print("[discord failed] Undelivered messages remain, but DISCORD_WEBHOOK_URL is not set.",
+                      file=sys.stderr)
+                remaining.append(item)
+                continue
+            if unavailable:
+                remaining.append(item)
+                continue
+            text = "(Delayed alert: retrying a previous Discord delivery)\n" + item["text"]
+            success = True if DRY_RUN else send_discord(text)
+            if DRY_RUN:
+                notify(text)
+            if not success:
+                unavailable = True
+                remaining.append(item)
+        if remaining != items:
+            log.at[i, "discord_pending"] = encode_pending(remaining)
+            write_sr_log(path, log)
+
+
+def check_sr(args):
+    symbol = args.yf
+    strategy_sr.instrument_for(symbol)
+    period = args.period if args.period_explicit else "60d"
+    if args.csv:
+        raw = pd.read_csv(args.csv)
+        df = strategy_sr.normalize_bars(raw)
+        now = pd.Timestamp.now(tz="UTC")
+        df = df[df.index + pd.Timedelta(minutes=5) <= now]
+    else:
+        df = fetch_5m(symbol, period)
+    if len(df) < 700:
+        raise RuntimeError(f"Only {len(df)} closed 5-minute bars - need more history for the 15m 200 SMA and swing levels.")
+
+    include_4h = os.getenv("SR_INCLUDE_4H", "1").strip().lower() not in ("0", "false", "no")
+    trades = strategy_sr.run_strategy(df, symbol, include_4h=include_4h)
+    log_path = args.log
+    retry_sr_pending(log_path, symbol)
+
+    log = read_sr_log(log_path)
+    known = set()
+    if len(log):
+        for row in log.itertuples():
+            known.add(sr_key(row.symbol, row.entry_time, row.setup, row.direction))
+
+    # Update outcomes for signals that were already alerted.
+    changed = False
+    if len(log) and len(trades):
+        by_key = {}
+        for trade in trades.itertuples(index=False):
+            by_key[sr_key(trade.symbol, trade.entry_time, trade.setup, trade.direction)] = trade
+        for i, row in log[log.symbol == symbol].iterrows():
+            trade = by_key.get(sr_key(row.symbol, row.entry_time, row.setup, row.direction))
+            if trade is None or row.status == "closed" or trade.status != "closed":
+                continue
+            log.at[i, "exit_time"] = trade.exit_time
+            log.at[i, "exit"] = trade.exit
+            log.at[i, "exit_reason"] = trade.exit_reason
+            log.at[i, "R"] = trade.R
+            log.at[i, "status"] = "closed"
+            changed = True
+            text = strategy_sr.format_result(trade._asdict() if hasattr(trade, "_asdict") else trade)
+            items = pending_items(log.at[i, "discord_pending"])
+            items += notify_record(text, "result")
+            log.at[i, "discord_pending"] = encode_pending(items)
+        if changed and not DRY_RUN:
+            write_sr_log(log_path, log)
+
+    last_end = df.index[-1] + pd.Timedelta(minutes=5)
+    age_min = (pd.Timestamp.now(tz="UTC") - last_end).total_seconds() / 60
+    if age_min > 5 * 3:
+        print(f"[{datetime.now():%H:%M:%S}] latest closed 5m bar ended {age_min:.0f} min ago - market closed or data delayed.")
+        return
+
+    lookback = max(1, args.lookback)
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=5 * lookback + 5)
+    sent = 0
+    if len(trades):
+        for trade in trades.itertuples(index=False):
+            entry_time = pd.Timestamp(trade.entry_time)
+            if entry_time.tzinfo is None:
+                entry_time = entry_time.tz_localize(strategy_sr.TZ)
+            entry_utc = entry_time.tz_convert("UTC")
+            key = sr_key(symbol, trade.entry_time, trade.setup, trade.direction)
+            if key in known:
+                continue
+            if entry_utc < cutoff:
+                continue
+            late = (pd.Timestamp.now(tz="UTC") - entry_utc).total_seconds() / 60
+            text = strategy_sr.format_alert(trade._asdict(), detected_late_min=late)
+            if trade.status == "closed":
+                text += f"\nAlready {trade.exit_reason} at {float(trade.exit):.2f} before this alert."
+            pending = notify_record(text, "signal", expires=(entry_utc + pd.Timedelta(hours=3)).isoformat())
+            row = {
+                "bar_time": pd.Timestamp(trade.bar_time).isoformat(),
+                "entry_time": entry_time.isoformat(),
+                "symbol": symbol,
+                "setup": trade.setup,
+                "direction": trade.direction,
+                "level_type": trade.level_type,
+                "level_source": trade.level_source,
+                "level": trade.level,
+                "entry": trade.entry,
+                "stop": trade.stop,
+                "target": trade.target,
+                "risk_pts": trade.risk_pts,
+                "exit_time": trade.exit_time if trade.status == "closed" else "",
+                "exit": trade.exit if trade.status == "closed" else "",
+                "exit_reason": trade.exit_reason if trade.status == "closed" else "",
+                "R": trade.R if trade.status == "closed" else "",
+                "status": trade.status,
+                "discord_pending": encode_pending(pending),
+            }
+            if not DRY_RUN:
+                exists = os.path.exists(log_path) and os.path.getsize(log_path) > 0
+                with open(log_path, "a", newline="") as fh:
+                    writer = csv.DictWriter(fh, fieldnames=SR_LOG_COLS)
+                    if not exists:
+                        writer.writeheader()
+                    writer.writerow(row)
+            known.add(key)
+            sent += 1
+    print(f"{sent} new S/R signal(s) in this check.")
+    print(f"[{datetime.now():%H:%M:%S}] checked {symbol} 5m through {last_end.tz_convert(strategy_sr.TZ):%m-%d %H:%M} ET - done.")
+
+
 def seconds_to_next_bar(bar_min, buffer_s=20):
     now = datetime.now(timezone.utc)
     secs_into = (now.minute * 60 + now.second + now.hour * 3600) % (bar_min * 60)
@@ -601,7 +817,11 @@ def main():
     ap.add_argument("--test-alert", action="store_true", help="send a test notification and exit")
     ap.add_argument("--dry-run", action="store_true",
                     help="check once and print Discord payloads without sending or changing the signal log")
+    ap.add_argument("--strategy", choices=["auto", "sr", "research"], default=None,
+                    help="sr = support/resistance engine (default for NQ and gold); research = rules.json")
+    ap.add_argument("--csv", default=None, help="optional 5-minute CSV instead of Yahoo, for replay")
     args = ap.parse_args()
+    args.period_explicit = any(a == "--period" or a.startswith("--period=") for a in sys.argv[1:])
 
     DRY_RUN = args.dry_run
     _delivery_failed = False
@@ -623,6 +843,39 @@ def main():
                              "(or both Telegram variables).")
         if not notify("Test alert from signal_bot.py - notifications are working."):
             raise SystemExit(1)
+        return
+
+    strategy = choose_strategy(args)
+    if strategy == "sr":
+        if args.log == "signals.csv":
+            args.log = "sr_signals.csv"
+        print(f"Watching {args.yf} with the support/resistance strategy on closed 5-minute bars. "
+              "Alerts only - no orders are placed.")
+        if not DRY_RUN and not hook and not telegram:
+            print("WARNING: DISCORD_WEBHOOK_URL is not set. Signals will only be printed to the console.",
+                  file=sys.stderr)
+        if DRY_RUN:
+            with tempfile.TemporaryDirectory(prefix="signal-dry-run-") as tmp:
+                original = args.log
+                args.log = os.path.join(tmp, "sr_signals.csv")
+                if os.path.exists(original):
+                    shutil.copyfile(original, args.log)
+                check_sr(args)
+            return
+        while True:
+            _delivery_failed = False
+            _discord_failed = False
+            failed = False
+            try:
+                check_sr(args)
+            except Exception:
+                traceback.print_exc()
+                failed = True
+            if args.once:
+                if failed or _delivery_failed:
+                    raise SystemExit(1)
+                break
+            time.sleep(seconds_to_next_bar(5))
         return
 
     rules_data = load_rules(args.rules)

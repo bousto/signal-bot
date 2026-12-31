@@ -2,9 +2,10 @@ name: Signal bot
 
 on:
   schedule:
-    # Every 15 min, Mon-Fri, 12:00-22:59 UTC (covers the US cash session in both EST and EDT).
-    # GitHub cron uses UTC. Widen the hours (e.g. "*/15 * * * 0-5") to also catch overnight/Asia rules.
-    - cron: "*/15 12-22 * * 1-5"
+    # Every 5 min, Mon-Fri, 12:00-16:55 UTC.
+    # Covers gold 08:20-11:00 ET and NQ 09:30-11:30 ET in both EST and EDT.
+    # GitHub does not guarantee cron timing; runs can start late or be skipped.
+    - cron: "*/5 12-16 * * 1-5"
   workflow_dispatch:
     inputs:
       test_alert:
@@ -43,8 +44,9 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          SYMBOL: ${{ vars.SYMBOL || 'NQ=F' }}
+          SYMBOL: ${{ vars.SYMBOL || 'NQ=F,GC=F' }}
           INTERVAL: ${{ vars.INTERVAL || '15m' }}
+          STRATEGY: ${{ vars.STRATEGY || 'auto' }}
           TEST_ALERT: ${{ inputs.test_alert }}
           DRY_RUN: ${{ inputs.dry_run }}
         shell: bash
@@ -56,6 +58,7 @@ jobs:
 
           period=30d
           if [ "$INTERVAL" = "1m" ]; then period=7d; fi
+          if [ "$STRATEGY" != "research" ]; then period=60d; fi
           extra=()
           if [ "$DRY_RUN" = "true" ]; then extra+=(--dry-run); fi
 
@@ -76,7 +79,7 @@ jobs:
               rules="rules_$base.json"
             fi
             python signal_bot.py --yf "$symbol" --interval "$INTERVAL" --period "$period" \
-              --rules "$rules" --lookback 3 --once "${extra[@]}" || status=1
+              --rules "$rules" --strategy "$STRATEGY" --lookback 12 --once "${extra[@]}" || status=1
           done
           if [ "$ran" -eq 0 ]; then
             echo "No symbols configured." >&2
@@ -88,10 +91,10 @@ jobs:
         if: ${{ !cancelled() && !inputs.dry_run && !inputs.test_alert }}
         shell: bash
         run: |
-          if [ -n "$(git status --porcelain signals.csv 2>/dev/null)" ]; then
+          if [ -n "$(git status --porcelain signals.csv sr_signals.csv 2>/dev/null)" ]; then
             git config user.name "signal-bot"
             git config user.email "signal-bot@users.noreply.github.com"
-            git add signals.csv
+            git add -A -- signals.csv sr_signals.csv
             git commit -m "Update signals log"
             if ! git push; then
               git pull --rebase origin "$GITHUB_REF_NAME"

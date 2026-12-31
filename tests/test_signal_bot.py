@@ -265,7 +265,7 @@ class BotTests(unittest.TestCase):
                 real_check(args, data)
         self._inner_check = inner
         with patch.object(sys, "argv", ["signal_bot.py", "--yf", "NQ=F", "--rules", str(rules),
-                                       "--log", self.log, "--dry-run"]), \
+                                       "--log", self.log, "--dry-run", "--strategy", "research"]), \
              patch.object(bot, "check_once", side_effect=checked):
             bot.main()
         self.assertEqual(self.requests, [])
@@ -276,7 +276,7 @@ class BotTests(unittest.TestCase):
         self.scenario()
         rules = Path(self.tmp.name) / "rules.json"
         rules.write_text(json.dumps(self.rules))
-        base = ["signal_bot.py", "--yf", "NQ=F", "--rules", str(rules), "--log", self.log]
+        base = ["signal_bot.py", "--yf", "NQ=F", "--rules", str(rules), "--log", self.log, "--strategy", "research"]
         with patch.object(bot, "load_dotenv"):
             with patch.object(sys, "argv", base + ["--test-alert"]):
                 os.environ["DISCORD_WEBHOOK_URL"] = ""
